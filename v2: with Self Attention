@@ -1,0 +1,113 @@
+import os
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+# 1. Your Training Text
+text = "First Citizen: Before we proceed any further, hear me speak. All: Speak, speak."
+
+# 2. Vocab & Lockers
+chars = sorted(set(text))
+vocab_size = len(chars)
+stoi = {ch: i for i, ch in enumerate(chars)}
+itos = {i: ch for i, ch in enumerate(chars)}
+encode = lambda string: [stoi[ch] for ch in string]
+decode = lambda token_ids: ''.join([itos[token_id] for token_id in token_ids])
+
+# 3. GPU Box & 90/10 Split
+data = torch.tensor(encode(text), dtype=torch.long)
+n = int(0.9 * len(data))
+train_data = data[:n]
+val_data = data[n:]
+
+# 4. Batch Slicer & Brain Size Knobs
+batch_size = 16
+block_size = 16   # Looks back 16 letters at once!
+brain_size = 32   # Size of each letter's secret vector
+
+def get_batch(split):
+    box = train_data if split == 'train' else val_data
+    ix = torch.randint(len(box) - block_size, (batch_size,))
+    x = torch.stack([box[i : i + block_size] for i in ix])
+    y = torch.stack([box[i + 1 : i + block_size + 1] for i in ix])
+    return x, y
+
+# 5. Self-Attention Head (Q, K, V + torch.tril)
+class Head(nn.Module):
+    def __init__(self, head_size):
+        super().__init__()
+        self.key = nn.Linear(brain_size, head_size, bias=False)
+        self.query = nn.Linear(brain_size, head_size, bias=False)
+        self.value = nn.Linear(brain_size, head_size, bias=False)
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+
+    def forward(self, x):
+        B, T, C = x.shape
+        k = self.key(x)     # "What I advertise"
+        q = self.query(x)   # "What I am looking for"
+        scores = q @ k.transpose(-2, -1) * (C ** -0.5)
+        scores = scores.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+        weights = F.softmax(scores, dim=-1)
+        v = self.value(x)   # "Info I hand over"
+        return weights @ v
+
+# 6. Full GPT Model (Letters + Seat Numbers + Attention + Thinking Layer)
+class MiniGPT(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.token_table = nn.Embedding(vocab_size, brain_size)
+        self.seat_table = nn.Embedding(block_size, brain_size)
+        self.attention = Head(brain_size)
+        self.think = nn.Sequential(
+            nn.Linear(brain_size, brain_size * 4),
+            nn.ReLU(),
+            nn.Linear(brain_size * 4, brain_size),
+        )
+        self.final_guess = nn.Linear(brain_size, vocab_size)
+
+    def forward(self, input_ids, targets=None):
+        B, T = input_ids.shape
+        letter_vec = self.token_table(input_ids)
+        seat_vec = self.seat_table(torch.arange(T))
+        x = letter_vec + seat_vec
+        x = x + self.attention(x)
+        x = x + self.think(x)
+        logits = self.final_guess(x)
+
+        if targets is None:
+            loss = None
+        else:
+            B, T, C = logits.shape
+            logits = logits.view(B * T, C)
+            targets = targets.view(B * T)
+            loss = F.cross_entropy(logits, targets)
+        return logits, loss
+
+    def generate(self, input_ids, max_new_tokens):
+        for _ in range(max_new_tokens):
+            cropped_ids = input_ids[:, -block_size:] # Keep only last 16 seats!
+            logits, _ = self(cropped_ids)
+            logits = logits[:, -1, :]
+            probs = F.softmax(logits, dim=-1)
+            next_id = torch.multinomial(probs, num_samples=1)
+            input_ids = torch.cat((input_ids, next_id), dim=1)
+        return input_ids
+
+# 7. Sourdough Starter (Saves & overwrites 1 file: gpt_brain.pt)
+model = MiniGPT()
+if os.path.exists("gpt_brain.pt"):
+    model.load_state_dict(torch.load("gpt_brain.pt", weights_only=True))
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+
+for step in range(1500):
+    xb, yb = get_batch('train')
+    logits, loss = model(xb, yb)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+
+torch.save(model.state_dict(), "gpt_brain.pt")
+
+start_box = torch.zeros((1, 1), dtype=torch.long)
+print(decode(model.generate(start_box, max_new_tokens=100)[0].tolist()))
